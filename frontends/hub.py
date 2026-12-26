@@ -43,6 +43,7 @@ class HubClient:
                 async with websockets.connect(URL, open_timeout=3, max_size=None) as ws:
                     self._ws, self._lp = ws, asyncio.get_running_loop()
                     caps = [k for k, v in (('get', self.get_outputs), ('put', self.put_task), ('abort', self.abort), ('llm', self.llm), ('inject', self.inject)) if v]
+                    if 'suggest' in self.extra_ops: caps.append('suggest')
                     await ws.send(json.dumps({'op': 'hello', 'name': self.name, 'pid': os.getpid(),
                                               'fixed': self.fixed, 'caps': caps, 'sub': self.sub}))
                     async for raw in ws: await self._on_cmd(ws, json.loads(raw))
@@ -63,7 +64,7 @@ class HubClient:
         fp = (len(s), s[:24] + s[-24:])    # memoised on length+edges: guards index reuse after /clear
         if e and e[0] == fp: return e[1]
         body = NOISE.sub('', s)            # title = <summary> if present, else first meaningful line
-        m = re.search(r'<summary>\s*(.*?)\s*</summary>', body, re.DOTALL)
+        m = re.search(r'<summary>(.*?)(?:</summary\b|\n🛠️? Tool: )', body, re.I | re.S)
         t = (m.group(1) if m else body.strip()).strip().split('\n')[0]; t = t[:50] + '...' if len(t) > 50 else t or f'step {j + 1}'
         self._tc[(i, j)] = (fp, t); return t
     def _build(self, c):
@@ -113,7 +114,7 @@ class HubClient:
         if after_reply: await asyncio.to_thread(after_reply)
 
 _ROUTES = {'put': ('POST', 'put'), 'abort': ('POST', 'abort'), 'intervene': ('POST', 'intervene'), 'keyinfo': ('POST', 'keyinfo'),
-           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
+           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'suggest': ('POST', 'suggest'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
            'host': ('POST', 'host'), 'unhost': ('DELETE', 'host')}
 def call(name=None, op='peers', timeout=20, **kw):
     """Drive any registered GA over HTTP (token from temp/.hub_token), e.g. from another GA:
@@ -156,6 +157,12 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
         if not isinstance(text, str): return {'error': 'text must be a string', 'code': 'badop'}
         if getattr(agent, 'is_running', False): return {'error': f'peer {name} is busy', 'code': 'busy'}
         agent._hub_inbox.append(text)   # no put_task here: the UI's unified entrance sends it
+    def _suggest(c):
+        from frontends import suggest
+        if getattr(agent, '_loop', None): return {'error': 'Loop active', 'code': 'busy'}
+        if c.get('mode') not in ('off', 'fast', 'full'): return {'error': 'invalid mode', 'code': 'badop'}
+        suggest.set_mode(agent, c['mode'])
+        return {'ok': 1}
     def _llm(no=None):                  # no=None -> list; no=N -> switch channel (same as the stapp sidebar)
         if no is None: return {'cur': agent.llm_no, 'items': [n for _, n, _ in agent.list_llms()]}
         if getattr(agent, 'is_running', False): return {'error': f'peer {name} is busy', 'code': 'busy'}
@@ -177,8 +184,10 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
                                llm=llm or (_llm if hasattr(agent, 'list_llms') else None),
                                inject=inject or (_inject if hasattr(agent, 'intervene') else None),
                                state=lambda: {'run': bool(getattr(agent, 'is_running', False)),
+                                              'suggest_mode': None if getattr(agent, '_loop', None) else getattr(agent, 'suggest_mode', 'off'),
+                                              'suggestion': getattr(agent, 'suggestion', ''),
                                               'llm': getattr(getattr(agent, 'llmclient', None), 'name', '')},
-                               on_ev=on_ev, sub=sub, fixed=fixed, extra_ops=extra_ops)
+                               on_ev=on_ev, sub=sub, fixed=fixed, extra_ops={'suggest': _suggest, **(extra_ops or {})})
         agent._hub._host_q = host_q
         if callable(orig_put):
             def _wput(q, *a, **k):
@@ -350,6 +359,8 @@ if __name__ == '__main__':
         return out(await ask('host', {'op': 'host', 'act': 'stop', 'peer': name})) if 'host' in peers else {'ok': 1}
     @app.get('/api/{name}/llms')
     async def api_llms(name: str): return out(await ask(name, {'op': 'llm'}))
+    @app.post('/api/{name}/suggest')
+    async def api_suggest(name: str, body: dict): return out(await ask(name, {'op': 'suggest', 'mode': body.get('mode')}))
     @app.post('/api/{name}/llm')
     async def api_llm(name: str, body: dict): return out(await ask(name, {'op': 'llm', 'no': int(body.get('no', -1))}))
     # ---- optional P2P pairing; delete this block to remove it completely ----
