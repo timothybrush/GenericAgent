@@ -10,7 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(script_dir, '..')))
 sys.path.append(os.path.abspath(script_dir))
 
 import streamlit as st
-import time, json, re, threading, queue
+import time, json, re, threading, math
 
 from html import escape
 from types import SimpleNamespace
@@ -23,7 +23,6 @@ from agentmain import GenericAgent
 try:  # optional slash cmds; missing modules must not block main chat
     import chatapp_common  # monkey-patches GenericAgent: /continue /btw /review
     from continue_cmd import handle_frontend_command, reset_conversation, list_sessions, extract_ui_messages
-    from btw_cmd import handle_frontend_command as btw_handle_frontend
     from export_cmd import last_assistant_text, export_to_temp, wrap_for_clipboard
     _SLASH = True
 except ImportError:
@@ -50,8 +49,10 @@ st.markdown("""
 [data-testid="stBottom"]{position:fixed!important;bottom:0!important;left:0!important;right:0!important;width:100vw!important;z-index:999;background:var(--background-color,#fff)}
 @media (min-width:768px){[data-testid="stSidebar"][aria-expanded="true"]~div [data-testid="stBottom"]{left:300px!important;width:calc(100vw - 300px)!important}}
 .stMainBlockContainer{padding-bottom:10rem!important}
+textarea[placeholder^="⟳ "]::placeholder{color:#16a34a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ga-usage {display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 1rem; padding:0 1.625rem;
            font-size:.8125rem; font-variant-numeric:tabular-nums; opacity:.65; overflow-wrap:anywhere}
+.ga-usage span:first-child {white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
 @media(max-width:600px){.ga-usage{padding:0 1rem; font-size:.75rem}}
 [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] hr,
 [data-testid="stSidebar"] hr{margin:0.55rem 0!important}
@@ -102,6 +103,7 @@ def T(key): return I18N.get(LANG, I18N['zh']).get(key, key)
 @st.cache_resource
 def init():
     agent = GenericAgent()
+    agent._ui_messages, agent._ui_task, agent._ui_last = [], None, None
     threading.Thread(target=agent.run, daemon=True).start()
     return agent
 
@@ -129,13 +131,8 @@ if not agent.llmclients:
     st.stop()
 
 state = st.session_state
-mode = getattr(agent, 'suggest_mode', 'off')
-loop = getattr(agent, '_loop', None)
-
-def _reset_suggest():
-    agent._loop = agent._controller = None
-    agent.suggestion = ''
-
+snapshot = suggest.state(agent)
+mode, loop, hint = snapshot['suggest_mode'], bool(snapshot['loop']), snapshot['suggestion']
 
 st.title("🖥️ Cowork")
 
@@ -155,10 +152,10 @@ def render_sidebar():
     st.caption(f"LLM Core: {llm_labels.get(current_idx, str(current_idx))}")
     selected_idx = st.selectbox("LLM", llm_idxs, format_func=llm_labels.get, label_visibility="collapsed", key="sidebar_llm_select")
     if selected_idx != current_idx:
-        _reset_suggest()
+        suggest.set_loop(agent)
         agent.next_llm(selected_idx); st.rerun()
     if st.button(T('force_stop')):
-        _reset_suggest()
+        suggest.set_loop(agent)
         state._turn = None
         agent.abort()
         st.toast("Stop signal sent")
@@ -195,28 +192,16 @@ def render_sidebar():
     selected = st.radio('对话预测' if LANG == 'zh' else 'Suggest', modes, index=modes.index(mode.title()), horizontal=True,
                     help='Fast · 复用主对话上下文。Full · 独立 GA，首次会检索 L4 历史。Tab 采纳，Esc 忽略。').lower()
     if selected != mode:
-        _reset_suggest()
         state._turn = time.time_ns()
         suggest.set_mode(agent, selected)
         st.rerun(scope='app')
     if mode != 'off':
-        with st.expander('Loop · 自动发送' if LANG == 'zh' else 'Loop · Auto-send', expanded=bool(loop)):
+        with st.expander('Loop · 自动发送' if LANG == 'zh' else 'Loop · Auto-send', expanded=loop):
             objective = st.text_area('用户目标（留空沿用当前任务）' if LANG == 'zh' else 'Goal (defaults to current task)',
-                                     key='loop_prompt_input', height=68, disabled=bool(loop)).strip()
-            if loop:
-                if st.button('⏹️ Stop Loop'):
-                    agent._loop = None
-                    st.rerun(scope='app')
-            elif st.button('启动 Loop' if LANG == 'zh' else 'Start Loop',
-                           disabled=idle and not (agent.all_outputs or objective)):
-                objective = objective or '以当前对话中用户提出的目标为准'
-                agent._loop = SimpleNamespace(suggestion=None, instruction=f"""用户的 loop 诉求：<objective>{objective}</objective>
-判断主 agent 是否偷懒、是否真正达成诉求。复述目标或用简短指令督促其继续（将自动发送）。
-如：别停，继续 / 这就叫最优？你优化到位了吗 / 看我要求，你达成了吗 / 你能不能看看记忆 / 把关键发现和阶段性成果落盘，然后继续
-只允许催促，不评价任务，不宣告完成，不让 agent 停止。""")
-                if idle:
-                    if agent.all_outputs: suggest.predict(agent)
-                    else: state._inject_prompt = objective
+                                     key='loop_prompt_input', height=68, disabled=loop).strip()
+            label = '⏹️ Stop Loop' if loop else ('启动 Loop' if LANG == 'zh' else 'Start Loop')
+            if st.button(label, disabled=not loop and idle and not (agent.all_outputs or objective)):
+                suggest.set_loop(agent, None if loop else objective)
                 st.rerun(scope='app')
     st.divider()
     if st.session_state.autonomous_enabled:
@@ -237,13 +222,32 @@ def render_sidebar():
             st.session_state.portal_wait = tuple(n for _, n, _ in agent.list_llms())
             _sp(); st.rerun(scope="app")
 
-task = getattr(agent, '_ui_task', None)
-idle = not agent.is_running and not (task and task.queue)
-hint = getattr(loop or agent, 'suggestion', '') if idle and mode != 'off' else ''
-pending = hint is None
-if loop and idle and not pending and (not hint or hint.startswith('/') or '停止循环' in hint):
-    agent._loop = loop = None
-    hint = ''
+state.messages = agent._ui_messages
+
+def _sync_tasks():
+    # One shared cursor, including tasks submitted outside Streamlit between ticks.
+    with agent.lock:
+        agent.updated.clear()
+        records = agent.all_outputs
+        i = len(records)
+        while i and records[i - 1] is not agent._ui_last: i -= 1
+        for record in records[i:]:
+            task = agent._ui_task
+            if not task or task.record is not record:
+                agent._ui_messages.append({'role': 'user', 'content': record['input']})
+                task = agent._ui_task = SimpleNamespace(record=record, start=time.time(), result=None)
+            if not record['done']: break
+            text = ''.join(record['outputs'])
+            if 'error' in record: text += f"\n```\n{record['error']}\n```"
+            if text: agent._ui_messages.append({'role': 'assistant', 'content': text})
+            task.result = time.time() - task.start, usage_label(agent, task.start, inline_ttft=True)
+            agent._ui_last = record
+            state.last_reply_time = int(time.time())
+
+_sync_tasks()
+task = agent._ui_task
+idle = not agent.task_queue.unfinished_tasks
+pending = loop or hint is None
 
 with st.sidebar: render_sidebar()
 
@@ -309,20 +313,22 @@ def render_segments(segments, suffix='', key='h'):
 
 def _cancel_main_task():
     agent.abort()
-    agent._ui_task = None
+    with agent.lock:
+        agent._ui_task = None
+        agent._ui_last = agent.all_outputs[-1] if agent.all_outputs else None
 
 
 def _render_usage():
+    if until := snapshot.get('loop_until'):
+        secs = max(0, math.ceil(until - time.time()))
+        return _stats.html(f'<div class="ga-usage"><span>⏳ {secs // 60:02}:{secs % 60:02} · {escape(snapshot["loop_prompt"])}</span></div>')
     if not task: return
     elapsed, (usage, detail) = task.result or (time.time() - task.start, usage_label(agent, task.start, inline_ttft=True))
     secs = max(0, int(elapsed))
-    clock = f"{'●' if task.queue else '✓'} {secs // 60:02}:{secs % 60:02}"
-    left = ' · '.join(filter(None, [clock, detail]))
+    clock = f"{'✓' if task.result else '●'} {secs // 60:02}:{secs % 60:02}"
+    left = ' · '.join(filter(None, [clock, not task.result and snapshot.get('loop_prompt'), detail]))
     _stats.html(f'<div class="ga-usage"><span>{escape(left)}</span><span>{escape(usage)}</span></div>')
 
-
-if not hasattr(agent, "_ui_messages"): agent._ui_messages = st.session_state.get("messages", [])
-if "messages" not in st.session_state: st.session_state.messages = agent._ui_messages
 if not hasattr(agent, "_hub"):
     try:
         import hub; agent._hub = hub.connect(agent, 'stapp')
@@ -330,7 +336,8 @@ if not hasattr(agent, "_hub"):
 # Lazy history: long sessions (esp. after loop) render thousands of elements on every
 # full-app rerun → seconds of gray/RUNNING. Only render the tail unless expanded.
 _HIST_TAIL = 10
-_msgs = st.session_state.messages
+revision = len(state.messages)
+_msgs = state.messages
 if len(_msgs) > _HIST_TAIL:
     if not st.session_state.get("show_full_history"):
         if st.button(T('show_earlier').format(n=len(_msgs) - _HIST_TAIL), key="_show_hist"):
@@ -369,17 +376,18 @@ _js_ime_fix = ("" if os.name == 'nt' else
 # Never put a prediction in the controlled textarea value until Tab. Keep dismissal
 # on the parent document across Streamlit iframe remounts and late predictions.
 _js_ghost = r"""
-((w, turn, text) => {
+((w, turn, text, running) => {
   const d = w.document, selector = 'textarea[data-testid=stChatInputTextArea]';
   const g = w.gaGhost ||= {};
   g.clear?.();
   const t = d.querySelector(selector);
-  if (!t || text === '' || g.dismissed === turn) return;
+  if (!t || (!running && (text === '' || g.dismissed === turn))) return;
   const original = t.placeholder;
   g.clear = () => {
     t.placeholder = original;
     t.oninput = t.oncompositionstart = t.onkeydown = g.clear = null;
   };
+  if (running) { t.placeholder = running; return; }
   const dismiss = () => { g.dismissed = turn; g.clear(); };
   if (t.value) return dismiss();
   t.oninput = t.oncompositionstart = dismiss;
@@ -392,23 +400,24 @@ _js_ghost = r"""
     t.dispatchEvent(new w.Event('input',{bubbles:true}));
   };
   t.placeholder = text === null ? 'Predicting...' : '⇥ Tab   ' + text;
-})(window.parent, %s, %s);
+})(window.parent, %s, %s, %s);
 """
-_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps('' if loop else hint).replace('<', r'\u003c'))
-_embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
-
 _stats = (getattr(st, 'bottom', None) or st._bottom).empty()  # private name before 1.62
-_typed = st.chat_input("any task?")
-_injected = None if _typed else st.session_state.pop('_inject_prompt', None)  # typed run: keep parked
-if _injected is None and not _typed and idle and getattr(agent, '_hub_inbox', None):
-    try: _injected = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
+prompt = st.chat_input("any task?") or st.session_state.pop('_inject_prompt', None)
+if not prompt and idle and getattr(agent, '_hub_inbox', None):
+    try: prompt = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
     except IndexError: pass                    # another tab won the pop
-prompt = _typed or _injected or (hint if loop else '')
+if prompt and re.match(r'^/btw(?:\s|$)', prompt.strip()):
+    prompt = prompt.strip()[4:].strip()
+    if prompt and agent.is_running:
+        agent.intervene = f'{agent.intervene}\n\n{prompt}' if agent.intervene else prompt
+        state.messages.append({'role': 'user', 'content': prompt})
+        with st.chat_message('user'): st.markdown(prompt)
+        prompt = ''
 if prompt:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     cmd = prompt.strip()
-    if cmd.startswith('/'): _reset_suggest()
-    elif loop: loop.suggestion = None
+    if cmd.startswith('/'): suggest.set_loop(agent)
     def _reset_and_rerun():
         _cancel_main_task()
         st.session_state.last_reply_time = int(time.time())
@@ -442,14 +451,6 @@ if prompt:
         if history: st.session_state.messages[:] = history + tail
         else: st.session_state.messages.extend([{"role": "user", "content": cmd, "time": ts}] + tail)
         _reset_and_rerun()
-    if cmd.startswith("/btw"):
-        if not _SLASH: _slash_missing('btw_cmd')
-        answer = btw_handle_frontend(agent, cmd)  # sync; bypasses put_task → main agent.run() untouched
-        st.session_state.messages.extend([
-            {"role": "user", "content": prompt, "time": ts},
-            {"role": "assistant", "content": answer, "time": ts},
-        ])
-        st.rerun()  # keep the main task running
     if cmd.startswith("/export"):
         parts = cmd.split(maxsplit=1)
         sub = parts[1].strip() if len(parts) > 1 else ""
@@ -484,38 +485,26 @@ if prompt:
             {"role": "assistant", "content": result, "time": ts},
         ])
         _reset_and_rerun()
-    # Regular prompt starts a new main task. Explicitly detach any prior task first;
-    # sidebar-only reruns never pass through this branch, so they keep the queue.
-    if not idle:
-        _cancel_main_task()
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    if not idle: _cancel_main_task()
     if agent._hub and not prompt.startswith('/'): agent._hub.emit('turn', {'state': 'walk'})
     with st.chat_message("user"): st.markdown(prompt)
     state._turn = time.time_ns()
-    # Like _ui_messages, the task belongs to the cached agent, not a browser tab.
-    task = agent._ui_task = SimpleNamespace(start=time.time(), queue=agent.put_task(prompt, source="user"), result=None)
+    agent.put_task(prompt, with_queue=False)
 
-# Paint the live bubble inside the fragment: external containers accumulate on old Streamlit.
-dq = task.queue if task else None
-@st.fragment(run_every=timedelta(seconds=1 if (dq or agent.is_running or pending) else 5))
+# Each tab repaints independently; only the shared message history needs synchronization.
+busy = bool(prompt) or not idle
+_btw_hint = "输入新任务，或用 /btw 插话…" if LANG == 'zh' else "New task, or /btw to steer"
+_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps(hint if idle and not loop else '').replace('<', r'\u003c'),
+                         json.dumps(('⟳ ' + snapshot['loop'] + (' · /btw' if busy else '')) if loop else _btw_hint if busy else '').replace('<', r'\u003c'))
+_embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
+
+@st.fragment(run_every=timedelta(seconds=1 if busy or pending else 5))
 def _tick():
-    if task is not getattr(agent, '_ui_task', None) or (dq and not task.queue):
-        st.rerun(scope='app')  # another tab started or finished a task
-    if dq:
-        for _ in range(256):
-            try: item = dq.get_nowait()
-            except queue.Empty: break
-            if 'done' not in item: continue
-            if task is not agent._ui_task: st.rerun(scope="app")
-            if item['done']:
-                state.messages.append({'role': 'assistant', 'content': item['done']})
-                state.last_reply_time = int(time.time())
-            task.result = time.time() - task.start, usage_label(agent, task.start, inline_ttft=True)
-            task.queue = None
-            st.rerun(scope='app')
-        # After stop + immediate submit, don't paint the previous task before dequeue.
-        steps = (list(((agent.all_outputs or [{}])[-1].get("outputs")) or [])
-                 if dq is getattr(agent, "_current_queue", None) else [])
+    if agent.updated.is_set(): _sync_tasks()
+    if task is not agent._ui_task or revision != len(state.messages) or busy != bool(agent.task_queue.unfinished_tasks):
+        st.rerun(scope='app')
+    if busy:
+        steps = list(task.record['outputs']) if task and not task.result else []
         live = re.sub(r'\**LLM Running \(Turn \d+\) \.\.\.\**\s*$', '',
                       (steps[-1] if steps else '') or '').rstrip()
         # Idempotent repaint inside the fragment's own subtree: the whole
@@ -525,12 +514,10 @@ def _tick():
             render_folds([(_step_title(steps[i] or '', i), steps[i] or '') for i in range(max(0, len(steps) - 1))], key="live")
             st.markdown(live + " ▌")
     _render_usage()
-    if dq or agent.is_running: return
-    if getattr(agent, '_hub_inbox', None):
-        st.rerun(scope="app"); return
-
-    if mode != getattr(agent, 'suggest_mode', 'off') or (mode != 'off' and hint != getattr(loop or agent, 'suggestion', '')): st.rerun(scope='app')
-    if pending or loop: return
+    if busy: return
+    if getattr(agent, '_hub_inbox', None) or snapshot != suggest.state(agent):
+        st.rerun(scope='app')
+    if pending: return
     if st.session_state.get('autonomous_enabled'):
         last = st.session_state.get('last_reply_time', int(time.time()))
         if time.time() - last > 1800:
