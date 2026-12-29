@@ -127,29 +127,27 @@ class _Reader:
 
 def _launch(path, audio, demo, video):
     cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio, f'--video={video}']
-    if demo: cmd += ['--demo', '--seconds', '120']
+    flags = ['--demo'] if demo else []
+    if demo: cmd += ['--seconds', '120']
     env = os.environ.copy()
     if sys.platform == 'darwin':
         from .mac import PANEL
         if not PANEL.is_file():
             raise RuntimeError('Run python plugins/ga_live/mac.py [/path/to/ffmpeg-9.1] first')
+        if video != 'screen': flags.append('--preview')
         if not recorder.is_stream(video):  # bundled capture build has no network protocols
             env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
     with path.with_suffix('.log').open('wb') as log:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, env=env,
+        proc = subprocess.Popen(cmd + flags, stdin=subprocess.PIPE, stderr=log, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    panel = None
-    if sys.platform == 'darwin':
-        # Both GA and the stop button can write q directly to FFmpeg's stdin.
-        try:
-            flags = ['--demo'] if demo else []
-            if video != 'screen': flags.append('--camera')
-            panel = subprocess.Popen([PANEL, path] + flags,
-                                     stdin=subprocess.DEVNULL, stdout=proc.stdin)
-        except OSError:
-            proc.kill()
-            proc.wait()
-            raise
+    if sys.platform != 'darwin': return proc, None
+    # Both GA and the stop button can write q directly to FFmpeg's stdin.
+    try:
+        panel = subprocess.Popen([PANEL, path, *flags], stdin=subprocess.DEVNULL, stdout=proc.stdin)
+    except OSError:
+        proc.kill()
+        proc.wait()
+        raise
     return proc, panel
 
 
@@ -171,7 +169,7 @@ def attach(handler, *, video='screen', audio='default', demo=False):
             raise RuntimeError('Stop the current Live before switching sources')
         return hooks[key].path
     try:
-        ffmpeg = ga_media._ffmpeg()
+        ga_media._ffmpeg()
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
@@ -187,21 +185,8 @@ def attach(handler, *, video='screen', audio='default', demo=False):
 
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
-        preview = None
-        thumb = path.with_suffix('.jpg') if panel and video != 'screen' else None
         while not handler.code_stop_signal and not done.wait(0.25):
             if proc.poll() is not None or (panel and panel.poll() is not None): break
-            if thumb and preview is None and path.exists():
-                # Follow the recording, not the device. Replace one thumbnail atomically.
-                try:
-                    preview = subprocess.Popen([
-                        ffmpeg, '-nostdin', '-loglevel', 'quiet', '-follow', '1',
-                        '-rw_timeout', '5000000', '-analyzeduration', '100000', '-threads', '1',
-                        '-f', 'mpegts', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
-                        '-vf', 'scale=320:360:force_original_aspect_ratio=decrease',
-                        '-update', '1', '-atomic_writing', '1', str(thumb)])
-                except OSError:
-                    thumb = None  # Preview is optional; keep recording.
         if proc.poll() is None:
             try: proc.communicate(b'q\n', timeout=5)
             except subprocess.TimeoutExpired:
@@ -210,10 +195,8 @@ def attach(handler, *, video='screen', audio='default', demo=False):
         if panel and panel.poll() is None:
             panel.terminate()
             panel.wait()
-        if preview:
-            preview.terminate()
-            preview.wait()
-            try: thumb.unlink(missing_ok=True)
+        if panel and video != 'screen':
+            try: path.with_suffix('.jpg').unlink(missing_ok=True)
             except OSError: pass
         # Keep the tail for the next turn unless the task itself was cancelled.
         while not handler.code_stop_signal and not done.wait(0.25): pass
