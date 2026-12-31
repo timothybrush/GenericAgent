@@ -20,18 +20,23 @@ def _text(value):
     return {'type': 'text', 'text': f'[Live {value}]'}
 
 
+def _ready(path):
+    return path.exists() and path.stat().st_size > 0
+
+
 class _Reader:
     # Measure cursor and decoded sample counts on the same clock, even for older recordings.
-    def __init__(self, path, video='screen'):
+    def __init__(self, path, video='screen', audio_path=None):
         self.source = 'screen' if video == 'screen' else 'camera'
         self.path = path
+        self.audio_path = audio_path or path
         self.cursor = 0  # first unconsumed audio sample, not wall time
         self.frame = -1
         self.last_sent = None
 
-    def _run(self, seek, *args):
+    def _run(self, seek, *args, source=None):
         cmd = [ga_media._ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
-               *seek, '-f', 'mpegts', '-i', str(self.path), *args]
+               *seek, '-f', 'mpegts', '-i', str(source or self.path), *args]
         return subprocess.run(cmd, capture_output=True, check=True, timeout=15,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
@@ -40,7 +45,7 @@ class _Reader:
         hz = recorder.AUDIO_HZ
         seek = ['-ss', str(start / hz - 2)] if start > 2 * hz else []
         return self._run(seek, '-map', '0:a:0', '-af',
-                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output)
+                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output, source=self.audio_path)
 
     def _levels(self, start):
         # Metadata only. Recheck the last (possibly partial) 100 ms window next poll.
@@ -98,35 +103,40 @@ class _Reader:
         while proc.poll() is None and not interrupted():
             now = time.monotonic()
             if deadline is not None and now >= deadline: return
-            if self.path.exists() and self.path.stat().st_size:
-                if audio:
-                    for scan, loud in self._levels(scan):
-                        if loud: last_sound = scan
-                if last_sound is not None:
-                    # Start of last loud block + 100 ms block + 300 ms quiet.
-                    if scan - last_sound >= recorder.AUDIO_HZ * 4 // 10: return
-                    if deadline is None: deadline = now + 5
-                elif self._video(probe=True):
-                    return
+            if audio and _ready(self.audio_path):
+                for scan, loud in self._levels(scan):
+                    if loud: last_sound = scan
+            if last_sound is not None:
+                # Start of last loud block + 100 ms block + 300 ms quiet.
+                if scan - last_sound >= recorder.AUDIO_HZ * 4 // 10: return
+                if deadline is None: deadline = now + 5
+            elif _ready(self.path) and self._video(probe=True):
+                return
             # Deduct probe time and wake immediately on recorder exit.
             wake = min(now + 0.5, deadline) if deadline is not None else now + 0.5
             try: proc.wait(timeout=max(0, wake - time.monotonic()))
             except subprocess.TimeoutExpired: pass
 
     def read(self, audio=True):
-        if not self.path.exists() or not self.path.stat().st_size: return []
         blocks = []
-        for extract in ([self._audio, self._video] if audio else [self._video]):
+        for path, extract, label in ((self.audio_path if audio else None, self._audio, 'audio'),
+                                     (self.path, self._video, self.source)):
             try:
-                blocks.extend(extract())
+                if path and _ready(path): blocks.extend(extract())
             except (OSError, subprocess.SubprocessError) as exc:
-                source = self.source if extract == self._video else 'audio'
-                blocks.append(_text(f'{source} unavailable: {type(exc).__name__}'))
+                blocks.append(_text(f'{label} unavailable: {type(exc).__name__}'))
         return blocks
 
 
-def _launch(path, audio, demo, video):
-    cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio, f'--video={video}']
+def _start(path, cmd, env=None):
+    with path.with_suffix('.log').open('wb') as log:
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, env=env,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+def _launch(path, audio, demo, video, mic_path):
+    track = 'none' if mic_path else audio
+    cmd = [sys.executable, recorder.__file__, str(path), '--audio', track, f'--video={video}']
     flags = ['--demo'] if demo else []
     if demo: cmd += ['--seconds', '120']
     env = os.environ.copy()
@@ -137,18 +147,19 @@ def _launch(path, audio, demo, video):
         if video != 'screen': flags.append('--preview')
         if not recorder.is_stream(video):  # bundled capture build has no network protocols
             env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
-    with path.with_suffix('.log').open('wb') as log:
-        proc = subprocess.Popen(cmd + flags, stdin=subprocess.PIPE, stderr=log, env=env,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if sys.platform != 'darwin': return proc, None
-    # Both GA and the stop button can write q directly to FFmpeg's stdin.
+    proc = _start(path, cmd + flags, env)
+    panel = None
     try:
-        panel = subprocess.Popen([PANEL, path, *flags], stdin=subprocess.DEVNULL, stdout=proc.stdin)
-    except OSError:
-        proc.kill()
-        proc.wait()
+        if sys.platform == 'darwin':
+            panel = subprocess.Popen([PANEL, path, *flags], stdin=subprocess.DEVNULL, stdout=proc.stdin)
+        mic = _start(mic_path, recorder.mic_command(mic_path, audio)) if mic_path else None
+    except BaseException:
+        for p in (panel, proc):
+            if p:
+                p.kill()
+                p.wait()
         raise
-    return proc, panel
+    return proc, mic, panel
 
 
 def attach(handler, *, video='screen', audio='default', demo=False):
@@ -173,8 +184,10 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
-    reader = _Reader(path, video)
-    proc, panel = _launch(path, audio, demo, video)
+    # Network stalls must not block Mac microphone capture.
+    mic_path = path.with_suffix('.mic.ts') if recorder.is_stream(video) and audio != 'none' else None
+    reader = _Reader(path, video, mic_path)
+    proc, mic, panel = _launch(path, audio, demo, video, mic_path)
     done = threading.Event()
     idle = '[Live] Continue observing.'
 
@@ -186,12 +199,13 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
         while not handler.code_stop_signal and not done.wait(0.25):
-            if proc.poll() is not None or (panel and panel.poll() is not None): break
-        if proc.poll() is None:
-            try: proc.communicate(b'q\n', timeout=5)
+            if any(p.poll() is not None for p in (proc, mic, panel) if p): break
+        for p, timeout in ((mic, 2), (proc, 5)):
+            if not p or p.poll() is not None: continue
+            try: p.communicate(b'q\n', timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+                p.kill()
+                p.wait()
         if panel and panel.poll() is None:
             panel.terminate()
             panel.wait()
@@ -230,7 +244,9 @@ def attach(handler, *, video='screen', audio='default', demo=False):
         try:
             handler._media.extend(reader.read(audio != 'none'))
             if ended:
-                msg = 'ended' if path.exists() and path.stat().st_size else f'failed; check {path.parent}'
+                msg = 'ended' if _ready(path) else f'failed; check {path.parent}'
+                if mic and mic.returncode:
+                    msg = f'microphone exited {mic.returncode}; check {mic_path.with_suffix(".log")}'
                 handler._media.append(_text(msg))
         except Exception as exc:
             handler._media.append(_text(f'error: {exc}'))

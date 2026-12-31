@@ -102,10 +102,21 @@ AUDIO_HZ = 24000
 MAX_EDGE = 1024  # Limit Live frames without reducing ordinary screenshot resolution.
 
 
+def mic_command(path, audio):
+    from .mac import PANEL
+    exe = PANEL.with_name('ffmpeg')
+    return [str(exe) if exe.is_file() else ffmpeg(), '-hide_banner', '-n',
+           '-f', 'avfoundation', '-i', f'none:{audio}', '-ac', '1', '-ar', str(AUDIO_HZ),
+           '-c:a', 'aac', '-b:a', '64k', '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(path)]
+
+
 def command(args):
     fps = str(args.fps)
     sources = inputs(fps, args.audio, args.demo, args.video)
     if sys.platform == 'darwin' and is_stream(args.video) and args.audio != 'none': sources = ['-use_wallclock_as_timestamps', '1', *sources, '-f', 'avfoundation', '-i', f'none:{args.audio}', '-map', '1:a', '-c:a', 'aac', '-af', 'aresample=24000:async=1000']
+    # HTTP MJPEG has no sender clock. Keep real arrival times even with a separate mic.
+    if args.video.lower().startswith(('http://', 'https://')) and args.audio == 'none':
+        sources = ['-use_wallclock_as_timestamps', '1', '-threads', '1', *sources]
     cmd = [ffmpeg(), '-hide_banner', '-n', *sources, '-map', '0:v:0']
     if args.audio != 'none' and not is_stream(args.video):
         track = '0:a:0' if sys.platform == 'darwin' and not args.demo else '1:a:0'
