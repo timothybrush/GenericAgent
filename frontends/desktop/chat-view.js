@@ -1,18 +1,50 @@
 // Default desktop chat UI. Native ES module: no JSX, npm or build step.
 // h is React.createElement; slots are live host elements (not HTML strings).
-export function chatLayout({ h, empty, body, composer }) {
-  return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined }, body, composer);
+export function chatLayout(props) {
+  const { h, empty, body, composer, loading, bridgeStatus = 'ready', lang, t } = props;
+  const notice = loading ? (lang === 'en' ? 'Restoring session…' : '正在恢复会话…')
+    : empty && bridgeStatus !== 'ready' && t(bridgeStatus === 'connecting' ? 'bridge.connecting' : 'bridge.offline');
+  return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined },
+    notice ? h('div', { className: 'ga-chat-offline', role: 'status' }, notice)
+      : body ?? (empty && welcome(props)), composer);
+}
+
+function welcome({ h, lang, icons, wordmarkLight, wordmarkDark, editorRef }) {
+  const presets = [
+    [icons.flag, '目标模式', 'Goal mode',
+      'Enter Goal mode: read L3 goal mode SOP, autonomously achieve the goal I describe next.'],
+    [icons.lightning, '自主行动', 'Autonomous mode',
+      'Enter autonomous mode: read memory/autonomous_operation_sop.md, select or plan tasks, execute independently and produce a report.'],
+    [icons.share, '集群协作', 'Hive',
+      'Start Goal Hive mode: follow hive SOP, spawn multiple workers to collaboratively achieve my next goal.'],
+    [icons.shield, '深度复核', 'Deep review',
+      'Enter reviewer mode: rigorously critique the latest output, check each item and report issues.'],
+    [icons.search, '找点事做', 'Find me work',
+      'Analyze my situation using the autonomous planning approach, generate a batch of TODOs that would interest me.'],
+  ];
+  function insert(prompt) {
+    const editor = editorRef.current;
+    editor?.focus();
+    editor?.setText(`${prompt} ${editor.getText()}`);
+  }
+  return h('div', { 'data-slot': 'empty-state-root' },
+    h('div', { 'data-slot': 'empty-state-wordmark' },
+      h('img', { src: wordmarkLight, alt: 'GenericAgent', className: 'empty-state-wordmark-light' }),
+      h('img', { src: wordmarkDark, alt: 'GenericAgent', className: 'empty-state-wordmark-dark' })),
+    h('div', { 'data-slot': 'empty-state-presets' }, presets.map(([Icon, zh, en, prompt]) =>
+      h('button', { key: en, type: 'button', className: 'empty-state-preset-btn', onClick: () => insert(prompt) },
+        h(Icon, { size: 'small', className: 'empty-state-preset-icon' }), lang === 'en' ? en : zh))));
 }
 
 // Main chat only. Arrange the live controls here; keep the editor's ref and handlers.
 export function composerLayout(props) {
-  const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
+  const { h, files, menu, modelSelector, submit } = props;
   const { input, selector, loopButton, btw } = useComposerControls(props);
   const row = (name, ...children) => h('div', { key: name, 'data-slot': `composer-${name}` }, ...children);
   return [
-    row('meta', status, h(TurnStats, { ...props, key: props.sid })),
-    row('surface', files, popovers, row('input-row', input),
-      row('toolbar', row('toolbar-left', menu, skills, selector, loopButton), row('toolbar-right', modelSelector, btw, submit))),
+    row('meta', h(TurnStats, { ...props, key: props.sid })),
+    row('surface', files, row('input-row', input),
+      row('toolbar', row('toolbar-left', menu, selector, loopButton), row('toolbar-right', modelSelector, btw, submit))),
   ];
 }
 
@@ -118,11 +150,24 @@ function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, tur
   return { selector, loopButton, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
 }
 
-export function assistantMessage({ h, isStreaming, parts, actions }) {
+export function question({ h, content, candidates, current, draft, sending, send }) {
+  async function answer(text) {
+    if (draft.getState().sending) return;
+    draft.setState({ sending: true });
+    try { await send(text); }
+    finally { draft.setState({ sending: false }); }
+  }
+  return h('div', { className: 'ga-question' }, content,
+    current && candidates?.length > 0 && h('div', { className: 'ga-answers' },
+      candidates.map((text, key) => h('button', { key, type: 'button', disabled: sending,
+        className: 'empty-state-preset-btn', onClick: () => answer(text) }, text))));
+}
+
+export function assistantMessage({ h, isStreaming, segments, parts, actions }) {
   return h('div', {
     'data-slot': 'aui_assistant-message-root', 'data-role': 'assistant',
     'data-streaming': isStreaming || undefined,
-  }, parts, actions);
+  }, isStreaming && !segments.length ? h('span', { 'data-slot': 'dither-square' }) : parts, actions);
 }
 
 function fmtSize(bytes) {
@@ -141,7 +186,7 @@ function iconForExt(name) {
   return '◎';
 }
 
-export function userMessage({ h, Fragment, content, msgId, images, files, imageUrl, skill, clamped, textRef }) {
+export function userMessage({ h, Fragment, content, msgId, images, files, imageUrl, clamped, textRef }) {
   if (!content && !images?.length && !files?.length) return null;
   const slot = (name, props = {}) => ({ 'data-slot': name, ...props });
   return h(Fragment, null,
@@ -155,8 +200,5 @@ export function userMessage({ h, Fragment, content, msgId, images, files, imageU
     h('div', slot('aui_user-message-root', { id: msgId ? `msg-${msgId}` : undefined,
       'data-msg-id': msgId || undefined, 'data-role': 'user' }),
       h('div', slot('user-bubble', { 'data-clamped': clamped || undefined }),
-        h('div', slot('user-bubble-text', { ref: textRef }), skill
-          ? h(Fragment, null, h('span', { className: 'skill-chip' }, `/${skill.id}`),
-              skill.rest && h(Fragment, null, ' ', skill.rest))
-          : content))));
+        h('div', slot('user-bubble-text', { ref: textRef }), content))));
 }
